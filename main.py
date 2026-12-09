@@ -54,13 +54,12 @@ def send_google_chat_reply(text, case_no):
         print(f"❌ Google Chat通信エラー: {e}")
 
 # ==============================================================================
-# 🎯 アップロード完了済みのGoogleドライブから固有URLを100%取得する関数
+# アップロード完了済みのGoogleドライブから固有URLを100%取得する関数
 # ==============================================================================
 def get_uploaded_drive_folder_url(parent_folder_name):
     try:
         print(f"🔎 アップロード完了済みの店舗フォルダIDを検索中... (`{parent_folder_name}`)")
         
-        # 1. rclone backend dirid でピンポイント検索
         dirid_res = subprocess.run(
             ["rclone", "backend", "dirid", "drive:", parent_folder_name],
             stdout=subprocess.PIPE,
@@ -73,7 +72,6 @@ def get_uploaded_drive_folder_url(parent_folder_name):
             print(f"🎯 固有IDの取得に成功しました: {f_id}")
             return f"https://drive.google.com/drive/folders/{f_id}"
 
-        # 2. 保険：lsjson による一覧照合
         result = subprocess.run(
             ["rclone", "lsjson", "drive:", "--dirs-only"],
             stdout=subprocess.PIPE,
@@ -102,10 +100,10 @@ def get_uploaded_drive_folder_url(parent_folder_name):
     return f"https://drive.google.com/drive/folders/{ROOT_FOLDER_ID}"
 
 # ==============================================================================
-# Gmail解析
+# Gmail解析（Python側でのTO判定・複数URL・データ名・期間抽出対応）
 # ==============================================================================
 def fetch_all_download_urls():
-    urls_with_ids = []
+    email_tasks = []
     mail = None
     
     for attempt in range(1, 4):
@@ -143,19 +141,43 @@ def fetch_all_download_urls():
                 if msg.is_multipart():
                     for part in msg.walk():
                         if part.get_content_type() in ["text/html", "text/plain"]:
-                            body = part.get_payload(decode=True).decode("utf-8", errors="ignore")
-                            if "download/media" in body: break
+                            payload = part.get_payload(decode=True).decode("utf-8", errors="ignore")
+                            body += "\n" + payload
                 else:
                     body = msg.get_payload(decode=True).decode("utf-8", errors="ignore")
-                    
-                url_match = re.search(r'https://next-cloudview\.safie\.link/download/media\?mediaid=[^\s"\'><]+', body)
-                if url_match:
-                    url = url_match.group(0)
-                    urls_with_ids.append({"url": url, "id": m_id})
+                
+                clean_body = body.replace("&", "&")
+                
+                # 1. mediaid= を含むダウンロードURLをすべて抽出（重複除外・順序保持）
+                found_urls = re.findall(r'https://next-cloudview\.safie\.link/download/media\?mediaid=[^\s"\'><]+', clean_body)
+                unique_urls = list(dict.fromkeys(found_urls))
+                
+                # 2. メール本文から「データ名 :」を抽出
+                data_name_match = re.search(r'データ名\s*[:：]\s*([^\r\n<]+)', clean_body)
+                data_name = data_name_match.group(1).strip() if data_name_match else ""
+                
+                # 3. メール本文から「リクエスト期間 :」を抽出
+                period_str = ""
+                period_match = re.search(
+                    r'リクエスト期間\s*[:：]\s*(\d{4})年\s*(\d{2})月\s*(\d{2})日\s*(\d{2})時\s*(\d{2})分[^～~]*[～~]\s*(\d{4})年\s*(\d{2})月\s*(\d{2})日\s*(\d{2})時\s*(\d{2})分',
+                    clean_body
+                )
+                if period_match:
+                    y1, m1, d1, h1, min1, y2, m2, d2, h2, min2 = period_match.groups()
+                    period_str = f"{y1}-{m1}-{d1} {h1}:{min1}〜{y2}-{m2}-{d2} {h2}:{min2}"
+                
+                if unique_urls:
+                    print(f"🔗 メールID {m_id.decode()} から {len(unique_urls)} 件のDLリンクを検出しました。")
+                    email_tasks.append({
+                        "urls": unique_urls,
+                        "id": m_id,
+                        "data_name": data_name,
+                        "period_str": period_str
+                    })
                     
             try: mail.logout()
             except: pass
-            return urls_with_ids
+            return email_tasks
 
         except Exception as e:
             print(f"⚠️ Gmail接続エラー ({e})。再接続します...")
@@ -220,17 +242,18 @@ def login_and_download(download_url):
         login_btn = "//sf-login-page//sf-login//form/div[2]/div[6]//sf-button-v1/div"
         driver.execute_script("arguments[0].click();", wait.until(EC.element_to_be_clickable((By.XPATH, login_btn))))
         
+        # 大容量ファイル用にタイムアウトを10分（600秒）へ設定
         timeout = 0
         while timeout < 600:
             crdownloads = list(download_dir.glob("*.crdownload"))
             zip_files = list(download_dir.glob("*.zip"))
             
-            if crdownloads and timeout % 15 == 0:
-                print(f"⏳ 大容量ファイルをDL中... ({timeout}秒経過)")
+            if crdownloads and timeout % 10 == 0:
+                print(f"⏳ 大容量ファイルをダウンロード中... ({timeout}秒経過)")
                 
             if not crdownloads and zip_files:
                 is_success = True
-                print(f"✅ ZIPダウンロード100%完了 (所要時間: {timeout}秒)")
+                print(f"✅ ZIPダウンロードが100%完了しました（所要時間: {timeout}秒）")
                 break
             time.sleep(3)
             timeout += 3
@@ -242,9 +265,9 @@ def login_and_download(download_url):
     return is_success
 
 # ==============================================================================
-# ローカル解凍 ＆ フォルダ展開
+# ローカル解凍 ＆ フォルダ展開（容量自動削減ロジック付き）
 # ==============================================================================
-def save_to_dest_folder():
+def save_to_dest_folder(mail_data_name="", mail_period_str=""):
     download_dir = Path("./downloads")
     zip_files = list(download_dir.glob("*.zip"))
     if not zip_files: 
@@ -255,29 +278,38 @@ def save_to_dest_folder():
     zip_name = target_zip.stem
     
     case_no = "unknown"
-    parent_folder_name = zip_name
+    parent_folder_name = ""
     date_folder_name = "unknown_date"
     time_str = ""
     
-    match = re.match(r'^(\d+)_(.+)_(\d{4}-\d{2}-\d{2})', zip_name)
-    if match:
-        case_no = match.group(1)
-        shop_name = match.group(2)
-        date_folder_name = match.group(3)
-        parent_folder_name = f"{case_no}_{shop_name}"
+    # 1. ZIPファイル名から日付（YYYY-MM-DD）を取得
+    date_match = re.search(r'(\d{4}-\d{2}-\d{2})', zip_name)
+    if date_match:
+        date_folder_name = date_match.group(1)
+
+    # 2. メール本文の「データ名」があれば案件No・店舗フォルダ名に優先使用
+    if mail_data_name:
+        cleaned_data_name = re.sub(r'_\d{4}-\d{2}-\d{2}$', '', mail_data_name).strip()
+        parent_folder_name = cleaned_data_name
+        c_match = re.match(r'^(\d+)', cleaned_data_name)
+        if c_match:
+            case_no = c_match.group(1)
     else:
-        case_match = re.match(r'^(\d+)', zip_name)
-        if case_match:
-            case_no = case_match.group(1)
-            
-        date_match = re.search(r'(\d{4}-\d{2}-\d{2})', zip_name)
-        if date_match:
-            date_folder_name = date_match.group(1)
-            parent_folder_name = zip_name.replace(f"_{date_folder_name}", "")
+        match = re.match(r'^(\d+)_(.+)_(\d{4}-\d{2}-\d{2})', zip_name)
+        if match:
+            case_no = match.group(1)
+            shop_name = match.group(2)
+            date_folder_name = match.group(3)
+            parent_folder_name = f"{case_no}_{shop_name}"
+        else:
+            case_match = re.match(r'^(\d+)', zip_name)
+            if case_match:
+                case_no = case_match.group(1)
+            parent_folder_name = zip_name.replace(f"_{date_folder_name}", "") if date_match else zip_name
 
     print(f"📦 ZIPファイルの解凍を開始します: {target_zip.name}")
     extracted_count = 0
-    
+
     try:
         with zipfile.ZipFile(target_zip, 'r') as zip_ref:
             infolist = zip_ref.infolist()
@@ -288,6 +320,7 @@ def save_to_dest_folder():
                 if not filename or filename.startswith('.') or '__MACOSX' in file_info.filename:
                     continue
                     
+                # 日付(YYYY-MM-DD)の後ろに続く時刻(HH-MM)をピンポイントで抽出
                 if not time_str and filename.endswith('.mp4'):
                     time_match = re.search(r'\d{4}-\d{2}-\d{2}[_T](\d{2})-(\d{2})', filename)
                     if time_match:
@@ -300,29 +333,30 @@ def save_to_dest_folder():
                 file_data = zip_ref.read(file_info.filename)
                 with open(final_path, 'wb') as f:
                     f.write(file_data)
-                
+                    
                 extracted_count += 1
                 if extracted_count % 5 == 0 or extracted_count == total_files:
-                    print(f"🚀 解凍進捗: [{extracted_count}/{total_files}] {filename}")
+                    print(f"🚀 解凍進捗: [{extracted_count}/{total_files}] {final_path.name}")
                     
     except Exception as extract_err:
         print(f"❌ 解凍処理中にエラーが発生しました: {extract_err}")
         return False
     finally:
+        # 解凍後は大容量ZIPを即座に削除してディスク容量を確保
         try:
             target_zip.unlink()
             print(f"🧹 ディスク容量確保のため、解凍済みのZIP（{target_zip.name}）を削除しました。")
         except Exception as del_err:
             print(f"⚠️ ZIP削除スキップ: {del_err}")
 
-    full_target_datetime = f"{date_folder_name}{time_str}"
-    return {"case_no": case_no, "parent": parent_folder_name, "date": full_target_datetime}
+    display_date = mail_period_str if mail_period_str else f"{date_folder_name}{time_str}"
+    return {"case_no": case_no, "parent": parent_folder_name, "date": display_date}
 
 # ==============================================================================
 # メイン処理
 # ==============================================================================
 if __name__ == "__main__":
-    # モード判定：--notify-only オプションが指定された場合は「通知のみ」を実行
+    # ステップ3用：ドライブ同期完了後の通知送信モード
     if len(sys.argv) > 1 and sys.argv[1] == "--notify-only":
         if CACHE_FILE.exists():
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
@@ -334,12 +368,13 @@ if __name__ == "__main__":
             print("\n📢 アップロード完了後のGoogleドライブから個別URLを取得して通知を送信中...")
             for case_no, res_item in processed_cases.items():
                 folder_url = get_uploaded_drive_folder_url(res_item["parent"])
+                dates_display = " / ".join(res_item["dates"])
                 
                 reply_text = (
                     f"└ ✅ *自動保存完了*\n"
                     f"📂 ドライブへの同期アップロードが正常に完了しました。\n"
                     f"🏢 対象店舗: `{res_item['parent']}`\n"
-                    f"📅 対象日時: `{res_item['date']}`\n"
+                    f"📅 対象日時: `{dates_display}`\n"
                     f"🔗 <{folder_url}|【共有URL】この案件の固定フォルダはこちら>\n"
                     f"⏳ 完了時刻: {now_jst}"
                 )
@@ -348,36 +383,58 @@ if __name__ == "__main__":
             print("📭 通知対象の情報が存在しませんでした。")
         sys.exit(0)
 
-    # --- 通常実行（動画DL＆解凍ステップ） ---
+    # ステップ1用：ダウンロード ＆ ローカル展開モード
     DRIVE_TARGET_PATH.mkdir(parents=True, exist_ok=True)
 
     print("🔍 Gmailスキャン開始...")
-    target_emails = fetch_all_download_urls()
+    email_tasks = fetch_all_download_urls()
     
-    if target_emails:
-        print(f"🎯 対象件数: {len(target_emails)} 件")
+    if email_tasks:
+        print(f"🎯 対象メール件数: {len(email_tasks)} 通")
         result_info_list = []
         
-        for idx, email_item in enumerate(target_emails, 1):
-            print(f"\n--- ［{idx} / {len(target_emails)} 件目］ ---")
-            if login_and_download(email_item['url']):
-                info = save_to_dest_folder()
-                if info:
-                    result_info_list.append(info)
-                    mark_email_as_read(email_item['id'])
-            time.sleep(1)
+        for idx, task in enumerate(email_tasks, 1):
+            urls = task["urls"]
+            data_name = task["data_name"]
+            period_str = task["period_str"]
+            print(f"\n=== ［{idx} / {len(email_tasks)} 通目］（URL数: {len(urls)} 件） ===")
+            all_urls_succeeded = True
+            
+            for u_idx, url in enumerate(urls, 1):
+                print(f"--- ［ファイル {u_idx} / {len(urls)}］ ---")
+                if login_and_download(url):
+                    info = save_to_dest_folder(mail_data_name=data_name, mail_period_str=period_str)
+                    if info:
+                        result_info_list.append(info)
+                    else:
+                        all_urls_succeeded = False
+                else:
+                    all_urls_succeeded = False
+                time.sleep(1)
+            
+            # メール内のすべてのURLが成功した場合のみ既読化
+            if all_urls_succeeded:
+                mark_email_as_read(task["id"])
+            else:
+                print(f"⚠️ メールID {task['id'].decode()} の一部URLでエラーが発生したため未読のまま残します。")
             
         print("\n✨ 動画のローカル展開完了")
         
-        # 案件ごとに重複を除外してキャッシュファイルに保存
+        # 重複通知を防止するため、案件No（case_no）ごとにユニーク（1つ）にまとめる
         processed_cases = {}
         for item in result_info_list:
             c_no = item["case_no"]
             if c_no not in processed_cases:
-                processed_cases[c_no] = item
-                
+                processed_cases[c_no] = {
+                    "case_no": c_no,
+                    "parent": item["parent"],
+                    "dates": [item["date"]]
+                }
+            else:
+                if item["date"] not in processed_cases[c_no]["dates"]:
+                    processed_cases[c_no]["dates"].append(item["date"])
+        
         with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(processed_cases, f, ensure_ascii=False, indent=2)
-            
     else:
         print("📭 新着の対象メールはありませんでした。")
