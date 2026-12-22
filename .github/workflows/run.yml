@@ -43,7 +43,7 @@ jobs:
         SAFIE_PW: ${{ secrets.SAFIE_PW }}
       run: python main.py
 
-- name: Googleドライブへ確実・同期アップロード（100%同期待機）
+    - name: Googleドライブへ確実・同期アップロード（100%同期待機）
       run: |
         if [ -d "/home/runner/upload_staging" ] && [ "$(ls -A /home/runner/upload_staging)" ]; then
           echo "🚀 ローカルに展開された動画を発見しました。Googleドライブへ確実に同期転送します..."
