@@ -43,11 +43,12 @@ jobs:
         SAFIE_PW: ${{ secrets.SAFIE_PW }}
       run: python main.py
 
-    - name: Googleドライブへ確実・同期アップロード（100%同期待機）
+- name: Googleドライブへ確実・同期アップロード（100%同期待機）
       run: |
         if [ -d "/home/runner/upload_staging" ] && [ "$(ls -A /home/runner/upload_staging)" ]; then
           echo "🚀 ローカルに展開された動画を発見しました。Googleドライブへ確実に同期転送します..."
-          rclone copy /home/runner/upload_staging drive: --verbose
+          # 同名フォルダの同時作成（重複）を防ぐため、--transfers 1 で順番に作成・転送
+          rclone copy /home/runner/upload_staging drive: --transfers 1 --checkers 1 --verbose
           echo "✨ すべてのフォルダと動画のクラウド同期が200%完了しました！"
         else
           echo "📭 アップロード対象の動画はありませんでした。"
