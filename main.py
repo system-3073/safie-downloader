@@ -4,10 +4,13 @@ import re
 import time
 import json
 import imaplib
+import smtplib
 import email
 import zipfile
 import requests
 import subprocess
+from email.mime.text import MIMEText
+from email.header import Header
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from selenium import webdriver
@@ -21,6 +24,10 @@ GMAIL_PASS = os.environ.get('GMAIL_PASS')
 SAFIE_ID = os.environ.get('SAFIE_ID')
 SAFIE_PW = os.environ.get('SAFIE_PW')
 CHAT_WEBHOOK_URL = os.environ.get('CHAT_WEBHOOK_URL')
+
+# メール通知用
+SENDER_EMAIL = os.environ.get('SENDER_EMAIL')
+NOTIFY_TO_EMAIL = os.environ.get('NOTIFY_TO_EMAIL')
 
 DRIVE_TARGET_PATH = Path("/home/runner/upload_staging")
 ROOT_FOLDER_ID = "17lDpuOIqM7iLQPLm_1EVOHqBxEQ7195K"
@@ -54,7 +61,36 @@ def send_google_chat_reply(text, case_no):
         print(f"❌ Google Chat通信エラー: {e}")
 
 # ==============================================================================
-# アップロード完了済みのGoogleドライブから固有URLを100%取得する関数
+# 完了報告メールを送信する関数（テスト時は NOTIFY_TO_EMAIL 優先）
+# ==============================================================================
+def send_completion_email(to_email, subject, body_text):
+    # テスト用アドレスが指定されていればそちらを優先、未設定なら依頼者アドレスへ送信
+    target_email = NOTIFY_TO_EMAIL.strip() if NOTIFY_TO_EMAIL else to_email
+    # 差出人表示は予備メールを優先（未設定なら親アカウント）
+    from_display = SENDER_EMAIL.strip() if SENDER_EMAIL else GMAIL_USER
+
+    if not target_email:
+        print("⚠️ 送信先メールアドレスが取得できないため、メール通知をスキップします。")
+        return
+    if not GMAIL_USER or not GMAIL_PASS:
+        print("⚠️ GMAIL_USER / GMAIL_PASS が設定されていないため、メール通知をスキップします。")
+        return
+
+    msg = MIMEText(body_text, "plain", "utf-8")
+    msg["Subject"] = Header(subject, "utf-8")
+    msg["From"] = from_display
+    msg["To"] = target_email
+
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
+            smtp.login(GMAIL_USER, GMAIL_PASS)
+            smtp.send_message(msg)
+        print(f"📧 完了報告メールを送信しました: {from_display} -> {target_email}")
+    except Exception as e:
+        print(f"❌ メール送信エラー ({target_email}): {e}")
+
+# ==============================================================================
+# アップロード完了済みのGoogleドライブから固有URLを取得する関数
 # ==============================================================================
 def get_uploaded_drive_folder_url(parent_folder_name):
     try:
@@ -100,7 +136,7 @@ def get_uploaded_drive_folder_url(parent_folder_name):
     return f"https://drive.google.com/drive/folders/{ROOT_FOLDER_ID}"
 
 # ==============================================================================
-# Gmail解析（Python側でのTO判定・複数URL・データ名・期間抽出対応）
+# Gmail解析（Python側でのTO判定・複数URL・データ名・期間・依頼者抽出対応）
 # ==============================================================================
 def fetch_all_download_urls():
     email_tasks = []
@@ -146,7 +182,7 @@ def fetch_all_download_urls():
                 else:
                     body = msg.get_payload(decode=True).decode("utf-8", errors="ignore")
                 
-                clean_body = body.replace("&", "&")
+                clean_body = body.replace("&amp;", "&")
                 
                 # 1. mediaid= を含むダウンロードURLをすべて抽出（重複除外・順序保持）
                 found_urls = re.findall(r'https://next-cloudview\.safie\.link/download/media\?mediaid=[^\s"\'><]+', clean_body)
@@ -166,13 +202,18 @@ def fetch_all_download_urls():
                     y1, m1, d1, h1, min1, y2, m2, d2, h2, min2 = period_match.groups()
                     period_str = f"{y1}-{m1}-{d1} {h1}:{min1}〜{y2}-{m2}-{d2} {h2}:{min2}"
                 
+                # 4. メール冒頭の「（t_noda@dd-grp.com）様」から依頼者アドレスを抽出
+                requester_match = re.search(r'[（(]([^（）()\s]+@[^（）()\s]+)[）)]\s*様', clean_body)
+                requester_email = requester_match.group(1).strip() if requester_match else ""
+                
                 if unique_urls:
                     print(f"🔗 メールID {m_id.decode()} から {len(unique_urls)} 件のDLリンクを検出しました。")
                     email_tasks.append({
                         "urls": unique_urls,
                         "id": m_id,
                         "data_name": data_name,
-                        "period_str": period_str
+                        "period_str": period_str,
+                        "requester_email": requester_email
                     })
                     
             try: mail.logout()
@@ -242,7 +283,6 @@ def login_and_download(download_url):
         login_btn = "//sf-login-page//sf-login//form/div[2]/div[6]//sf-button-v1/div"
         driver.execute_script("arguments[0].click();", wait.until(EC.element_to_be_clickable((By.XPATH, login_btn))))
         
-        # 大容量ファイル用にタイムアウトを10分（600秒）へ設定
         timeout = 0
         while timeout < 600:
             crdownloads = list(download_dir.glob("*.crdownload"))
@@ -320,7 +360,6 @@ def save_to_dest_folder(mail_data_name="", mail_period_str=""):
                 if not filename or filename.startswith('.') or '__MACOSX' in file_info.filename:
                     continue
                     
-                # 日付(YYYY-MM-DD)の後ろに続く時刻(HH-MM)をピンポイントで抽出
                 if not time_str and filename.endswith('.mp4'):
                     time_match = re.search(r'\d{4}-\d{2}-\d{2}[_T](\d{2})-(\d{2})', filename)
                     if time_match:
@@ -342,7 +381,6 @@ def save_to_dest_folder(mail_data_name="", mail_period_str=""):
         print(f"❌ 解凍処理中にエラーが発生しました: {extract_err}")
         return False
     finally:
-        # 解凍後は大容量ZIPを即座に削除してディスク容量を確保
         try:
             target_zip.unlink()
             print(f"🧹 ディスク容量確保のため、解凍済みのZIP（{target_zip.name}）を削除しました。")
@@ -356,7 +394,7 @@ def save_to_dest_folder(mail_data_name="", mail_period_str=""):
 # メイン処理
 # ==============================================================================
 if __name__ == "__main__":
-    # ステップ3用：ドライブ同期完了後の通知送信モード
+    # ステップ3用：ドライブ同期完了後のチャット通知・メール通知送信モード
     if len(sys.argv) > 1 and sys.argv[1] == "--notify-only":
         if CACHE_FILE.exists():
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
@@ -370,6 +408,7 @@ if __name__ == "__main__":
                 folder_url = get_uploaded_drive_folder_url(res_item["parent"])
                 dates_display = " / ".join(res_item["dates"])
                 
+                # Google Chat 通知
                 reply_text = (
                     f"└ ✅ *自動保存完了*\n"
                     f"📂 ドライブへの同期アップロードが正常に完了しました。\n"
@@ -379,6 +418,23 @@ if __name__ == "__main__":
                     f"⏳ 完了時刻: {now_jst}"
                 )
                 send_google_chat_reply(reply_text, case_no)
+
+                # 完了報告メール通知
+                email_subject = f"【自動保存完了】カメラ映像（{res_item['parent']}）"
+                email_body = (
+                    f"カメラ映像のGoogleドライブへの自動保存が完了しました。\n"
+                    f"内容をご確認ください。\n\n"
+                    f"■ 対象店舗: {res_item['parent']}\n"
+                    f"■ 対象日時: {dates_display}\n"
+                    f"■ 共有URL: {folder_url}\n"
+                    f"■ 完了時刻: {now_jst}\n\n"
+                    f"お問い合わせ先: 情報システム部まで\n"
+                )
+                send_completion_email(
+                    to_email=res_item.get("requester_email", ""),
+                    subject=email_subject,
+                    body_text=email_body
+                )
         else:
             print("📭 通知対象の情報が存在しませんでした。")
         sys.exit(0)
@@ -397,6 +453,7 @@ if __name__ == "__main__":
             urls = task["urls"]
             data_name = task["data_name"]
             period_str = task["period_str"]
+            requester_email = task["requester_email"]
             print(f"\n=== ［{idx} / {len(email_tasks)} 通目］（URL数: {len(urls)} 件） ===")
             all_urls_succeeded = True
             
@@ -405,6 +462,7 @@ if __name__ == "__main__":
                 if login_and_download(url):
                     info = save_to_dest_folder(mail_data_name=data_name, mail_period_str=period_str)
                     if info:
+                        info["requester_email"] = requester_email
                         result_info_list.append(info)
                     else:
                         all_urls_succeeded = False
@@ -412,7 +470,6 @@ if __name__ == "__main__":
                     all_urls_succeeded = False
                 time.sleep(1)
             
-            # メール内のすべてのURLが成功した場合のみ既読化
             if all_urls_succeeded:
                 mark_email_as_read(task["id"])
             else:
@@ -420,7 +477,6 @@ if __name__ == "__main__":
             
         print("\n✨ 動画のローカル展開完了")
         
-        # 重複通知を防止するため、案件No（case_no）ごとにユニーク（1つ）にまとめる
         processed_cases = {}
         for item in result_info_list:
             c_no = item["case_no"]
@@ -428,7 +484,8 @@ if __name__ == "__main__":
                 processed_cases[c_no] = {
                     "case_no": c_no,
                     "parent": item["parent"],
-                    "dates": [item["date"]]
+                    "dates": [item["date"]],
+                    "requester_email": item.get("requester_email", "")
                 }
             else:
                 if item["date"] not in processed_cases[c_no]["dates"]:
