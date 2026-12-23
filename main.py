@@ -394,6 +394,29 @@ def save_to_dest_folder(mail_data_name="", mail_period_str=""):
 # メイン処理
 # ==============================================================================
 if __name__ == "__main__":
+    # テスト用：メール送信のみを実行するモード
+    if len(sys.argv) > 1 and sys.argv[1] == "--test-email":
+        print("🧪 メール送信テストを開始します...")
+        jst = timezone(timedelta(hours=9))
+        now_jst = datetime.now(jst).strftime("%Y-%m-%d %H:%M")
+
+        test_subject = "【テスト送信】自動保存完了通知メールの確認"
+        test_body = (
+            f"これはメール送信機能のテスト通知です。\n"
+            f"内容をご確認ください。\n\n"
+            f"■ 対象店舗: テスト店舗（ダミー）\n"
+            f"■ 対象日時: 2026-12-23 10:00〜12:00\n"
+            f"■ 共有URL: https://drive.google.com/drive/folders/{ROOT_FOLDER_ID}\n"
+            f"■ 完了時刻: {now_jst}\n\n"
+            f"お問い合わせ先: 情報システム部まで\n"
+        )
+        send_completion_email(
+            to_email="",
+            subject=test_subject,
+            body_text=test_body
+        )
+        sys.exit(0)
+        
     # ステップ3用：ドライブ同期完了後のチャット通知・メール通知送信モード
     if len(sys.argv) > 1 and sys.argv[1] == "--notify-only":
         if CACHE_FILE.exists():
