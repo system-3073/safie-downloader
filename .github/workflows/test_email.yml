@@ -1,0 +1,27 @@
+name: Test Email Only
+
+on:
+  workflow_dispatch: # 手動実行ボタン専用
+
+jobs:
+  test_email_job:
+    runs-on: ubuntu-latest
+    steps:
+    - name: コードの読み込み
+      uses: actions/checkout@v4
+
+    - name: Pythonの準備
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.10'
+
+    - name: 依存ライブラリのインストール
+      run: pip install selenium requests
+
+    - name: メール送信テストのみ実行
+      env:
+        GMAIL_USER: ${{ secrets.GMAIL_USER }}
+        GMAIL_PASS: ${{ secrets.GMAIL_PASS }}
+        SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+        NOTIFY_TO_EMAIL: ${{ secrets.NOTIFY_TO_EMAIL }}
+      run: python main.py --test-email
