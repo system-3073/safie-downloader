@@ -101,7 +101,7 @@ def get_uploaded_drive_folder_url(parent_folder_name):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=20
+            timeout=30
         )
         f_id = dirid_res.stdout.strip()
         if f_id and not dirid_res.stderr and "error" not in f_id.lower():
@@ -109,11 +109,11 @@ def get_uploaded_drive_folder_url(parent_folder_name):
             return f"https://drive.google.com/drive/folders/{f_id}"
 
         result = subprocess.run(
-            ["rclone", "lsjson", "drive:", "--dirs-only"],
+            ["rclone", "lsjson", "drive:", "--dirs-only", "--max-depth", "1", "--no-modtime", "--no-mimetype"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=30
+            timeout=90
         )
         
         if result.stdout:
